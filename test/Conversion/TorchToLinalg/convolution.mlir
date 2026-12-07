@@ -151,6 +151,44 @@ func.func @transposedGroupedConvolution2D(%arg0: !torch.vtensor<[1,2,5,7],f32>) 
   return %6 : !torch.vtensor<[1,4,10,14],f32>
 }
 
+// A transposed conv with Cin = Cout = groups is depthwise: its expanded weight
+// [G, 1, 1, KH, KW] collapses to [G, KH, KW].
+// CHECK-LABEL:   func.func @transposedDepthwiseConvolution2D(
+// CHECK:         tensor.collapse_shape %{{.*}} {{\[}}[0, 1, 2], [3], [4]] : tensor<4x1x1x3x3xf32> into tensor<4x3x3xf32>
+// CHECK:         linalg.depthwise_conv_2d_nchw_chw
+// CHECK-SAME:        tensor<4x3x3xf32>
+func.func @transposedDepthwiseConvolution2D(%arg0: !torch.vtensor<[1,4,5,7],f32>, %arg1: !torch.vtensor<[4,1,3,3],f32>) -> !torch.vtensor<[1,4,11,15],f32> {
+  %none = torch.constant.none
+  %true = torch.constant.bool true
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %int4 = torch.constant.int 4
+  %0 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %3 = torch.aten.convolution %arg0, %arg1, %none, %0, %1, %2, %true, %1, %int4 : !torch.vtensor<[1,4,5,7],f32>, !torch.vtensor<[4,1,3,3],f32>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,4,11,15],f32>
+  return %3 : !torch.vtensor<[1,4,11,15],f32>
+}
+
+// With a channel multiplier (Cout = 2 * groups), the conv is not depthwise for
+// linalg and stays a grouped conv.
+// CHECK-LABEL:   func.func @depthwiseMultiplierConvolution2D(
+// CHECK-NOT:     linalg.depthwise_conv_2d_nchw_chw
+// CHECK:         linalg.conv_2d_ngchw_gfchw
+// CHECK-SAME:        tensor<4x2x1x3x3xf32>
+func.func @depthwiseMultiplierConvolution2D(%arg0: !torch.vtensor<[1,4,8,8],f32>, %arg1: !torch.vtensor<[8,1,3,3],f32>) -> !torch.vtensor<[1,8,6,6],f32> {
+  %none = torch.constant.none
+  %false = torch.constant.bool false
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int4 = torch.constant.int 4
+  %0 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.convolution %arg0, %arg1, %none, %0, %1, %0, %false, %1, %int4 : !torch.vtensor<[1,4,8,8],f32>, !torch.vtensor<[8,1,3,3],f32>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,8,6,6],f32>
+  return %2 : !torch.vtensor<[1,8,6,6],f32>
+}
+
 // CHECK-LABEL:   func.func @tranConv2dNegativePadding(
 // CHECK-SAME:                                         %[[INPUT_VTENSOR:.*]]: !torch.vtensor<[1,1,4,7],f32>) -> !torch.vtensor<[1,2,6,3],f32> attributes {torch.assume_strict_symbolic_shapes} {
 // CHECK-DAG:       %[[C2:.*]] = arith.constant 2 : index

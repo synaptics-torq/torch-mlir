@@ -1344,14 +1344,22 @@ public:
         cast<RankedTensorType>(input.getType()).getShape());
     auto weightShape = makeShapeTorchCompatible(
         cast<RankedTensorType>(weight.getType()).getShape());
+    // A grouped transposed conv has an expanded weight [G, Cout/G, Cin/G, ...],
+    // other convs have [Cout, Cin/G, ...]. Both start with G and a 1 when
+    // Cout == groups.
+    bool weightExpanded = transposed && numGroups > 1;
+    int64_t numLeadingDims = weightExpanded ? 3 : 2;
+    // Quantized depthwise convs keep the grouped lowering below.
     if (inShape[1] == numGroups && weightShape[0] == numGroups &&
-        weightShape[1] == 1) {
+        weightShape[1] == 1 && (!weightExpanded || weightShape[2] == 1) &&
+        !inputZp) {
       // Collapse weight shape (C/G == 1)
-      SmallVector<ReassociationIndices> collapsedDims = {{0, 1}};
-      SmallVector<int64_t> collapsedShape{weightShape[0] * weightShape[1]};
+      SmallVector<ReassociationIndices> collapsedDims = {
+          llvm::to_vector(llvm::seq<int64_t>(0, numLeadingDims))};
+      SmallVector<int64_t> collapsedShape{weightShape[0]};
       for (unsigned i = 0; i < numSpatialDims; i++) {
-        collapsedDims.push_back({i + 2});
-        collapsedShape.push_back(weightShape[i + 2]);
+        collapsedDims.push_back({numLeadingDims + i});
+        collapsedShape.push_back(weightShape[numLeadingDims + i]);
       }
       Type collapsedType = RankedTensorType::get(
           makeShapeLLVMCompatible(collapsedShape), weightDTy);
