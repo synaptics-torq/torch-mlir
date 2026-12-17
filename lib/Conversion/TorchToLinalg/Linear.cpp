@@ -949,12 +949,14 @@ public:
                                          "only constant group size supported.");
     Value groups = castIntToIndex(rewriter, loc, adaptor.getGroups());
 
-    // Adding support for 1d group convolution by converting the 1d-conv to
-    // 2d-conv.
-    // TODO: Replace this logic with the appropriate linalg op for 1-d group
-    // convolution once that support is added.
+    // Adding support for 1d group convolution and 1d quantized convolution by
+    // converting the 1d-conv to 2d-conv.
+    // TODO: Replace this logic with the appropriate linalg ops for 1-d group
+    // and 1-d quantized convolution once that support is added.
     bool is1DGroupConv = (numSpatialDims == 1 && numGroups != 1);
-    if (is1DGroupConv) {
+    bool is1DQuantizedConv = (numSpatialDims == 1 && inputZp);
+    bool is1DConvAs2D = is1DGroupConv || is1DQuantizedConv;
+    if (is1DConvAs2D) {
       // Unsqueezing the last dim of input and weight. Also extending the
       // dilation, stride, padding, and output padding lists.
       auto unsqueezeInputInfo =
@@ -1332,6 +1334,16 @@ public:
         conv = torch_to_linalg::convertTensorToElementType(rewriter, loc, conv,
                                                            resultElementType);
       }
+
+      if (is1DQuantizedConv) {
+        // Squeezing the last dim of the result of conv.
+        auto squeezeOutputInfo = squeezeTensor(rewriter, op, conv, /*dim=*/-1);
+        if (failed(squeezeOutputInfo)) {
+          return rewriter.notifyMatchFailure(op,
+                                             "cannot generate squeeze tensor");
+        }
+        conv = squeezeOutputInfo.value();
+      }
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, conv);
       return success();
     }
@@ -1433,7 +1445,7 @@ public:
                                                            resultElementType);
       }
 
-      if (is1DGroupConv) {
+      if (is1DConvAs2D) {
         // Squeezing the last dim of the result of conv.
         auto squeezeOutputInfo = squeezeTensor(rewriter, op, conv, /*dim=*/-1);
         if (failed(squeezeOutputInfo)) {
@@ -1597,7 +1609,7 @@ public:
                                                          resultElementType);
     }
 
-    if (is1DGroupConv) {
+    if (is1DConvAs2D) {
       // Squeezing the last dim of the result of conv.
       auto squeezeOutputInfo = squeezeTensor(rewriter, op, conv, /*dim=*/-1);
       if (failed(squeezeOutputInfo)) {

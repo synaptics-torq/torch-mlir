@@ -53,6 +53,37 @@ func.func @q_conv_test(%arg0: !torch.vtensor<[?,?,?,?],si8>, %arg1: !torch.vtens
 
 // -----
 
+// A 1-d quantized convolution is lowered as a 2-d one with a unit last dim.
+// CHECK-LABEL: func.func @q_conv1d_test
+// CHECK-DAG: %[[c3:.*]] = arith.constant 3 : i32
+// CHECK-DAG: %[[c7:.*]] = arith.constant 7 : i32
+// CHECK: %[[input:.*]] = tensor.expand_shape %{{.*}} {{\[\[}}0], [1], [2, 3]] output_shape [1, 2, 8, 1] : tensor<1x2x8xi8> into tensor<1x2x8x1xi8>
+// CHECK: %[[weight:.*]] = tensor.expand_shape %{{.*}} {{\[\[}}0], [1], [2, 3]] output_shape [3, 2, 3, 1] : tensor<3x2x3xi8> into tensor<3x2x3x1xi8>
+// CHECK: %[[conv:.*]] = linalg.conv_2d_nchw_fchw_q {dilations = dense<1> : vector<2xi64>, strides = dense<1> : vector<2xi64>}
+// CHECK-SAME: ins(%[[input]], %[[weight]], %[[c7]], %[[c3]] : tensor<1x2x8x1xi8>, tensor<3x2x3x1xi8>, i32, i32)
+// CHECK-SAME: -> tensor<1x3x6x1xi32>
+// CHECK: tensor.collapse_shape %[[conv]] {{\[\[}}0], [1], [2, 3]] : tensor<1x3x6x1xi32> into tensor<1x3x6xi32>
+func.func @q_conv1d_test(%arg0: !torch.vtensor<[1,2,8],si8>, %arg1: !torch.vtensor<[3,2,3],si8>, %arg2: !torch.vtensor<[3],si32>) -> !torch.vtensor<[1,3,6],f32> {
+  %false = torch.constant.bool false
+  %int1 = torch.constant.int 1
+  %int0 = torch.constant.int 0
+  %float1.000000e-04 = torch.constant.float 1.000000e-04
+  %int3 = torch.constant.int 3
+  %int7 = torch.constant.int 7
+  %float1.000000e-02 = torch.constant.float 1.000000e-02
+  %0 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+  %1 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+  %2 = torch.prim.ListConstruct  : () -> !torch.list<int>
+  %3 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float1.000000e-02, %int7 : !torch.vtensor<[1,2,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,2,8],!torch.qint8>
+  %4 = torch.aten._make_per_tensor_quantized_tensor %arg1, %float1.000000e-02, %int3 : !torch.vtensor<[3,2,3],si8>, !torch.float, !torch.int -> !torch.vtensor<[3,2,3],!torch.qint8>
+  %5 = torch.aten.convolution %3, %4, %arg2, %0, %1, %0, %false, %2, %int1 : !torch.vtensor<[1,2,8],!torch.qint8>, !torch.vtensor<[3,2,3],!torch.qint8>, !torch.vtensor<[3],si32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[1,3,6],si32>
+  %6 = torch.aten._make_per_tensor_quantized_tensor %5, %float1.000000e-04, %int0 : !torch.vtensor<[1,3,6],si32>, !torch.float, !torch.int -> !torch.vtensor<[1,3,6],!torch.qint32>
+  %7 = torch.aten.dequantize.tensor %6 : !torch.vtensor<[1,3,6],!torch.qint32> -> !torch.vtensor<[1,3,6],f32>
+  return %7 : !torch.vtensor<[1,3,6],f32>
+}
+
+// -----
+
 // CHECK-LABEL:   func.func @conv_broadcast(
 // CHECK-SAME:                              %[[arg0:.*]]: !torch.vtensor<[1,80,3000],f32>,
 // CHECK-SAME:                              %[[arg1:.*]]: !torch.vtensor<[1024,80,3],f32>,
