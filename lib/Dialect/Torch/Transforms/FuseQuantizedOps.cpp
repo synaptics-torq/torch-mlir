@@ -13,6 +13,7 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Transforms/Passes.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include <algorithm>
 #include <stack>
 
 using namespace mlir;
@@ -69,15 +70,6 @@ public:
                                 PatternRewriter &rewriter) const override {
     mlir::Location loc = op.getLoc();
     llvm::SmallVector<Value> operands(op->getOperands());
-
-    // Prevent fusion for 1d convolution ops and just do it as an f32 conv since
-    // there isn't a linalg named op for quantized 1-d convolution yet.
-    // TODO: Remove this and add support for 1-d quantized convolution.
-    int64_t inputRank =
-        cast<ValueTensorType>(operands[0].getType()).getSizes().size();
-    if (isa<Torch::AtenConvolutionOp>(op) && inputRank < 4)
-      return rewriter.notifyMatchFailure(
-          op, "1-d quantized convolution is not supported");
 
     SmallVector<QuantizedChain, 2> operandChains;
     for (unsigned i : QuantInfo<SrcOp>::operandsToQuantize) {
@@ -150,16 +142,17 @@ public:
         if (isa<Torch::AtenPadOp, Torch::AtenConstantPadNdOp>(currOp)) {
           Value floatPadValue = currOperands.back();
           Value quantPadValue;
+          // Fold as we go, so that a constant pad value is clamped below
           if (isa<Torch::NoneType>(floatPadValue.getType()))
             quantPadValue =
-                AtenFloatScalarOp::create(rewriter, loc, chain.zeroPoint);
+                rewriter.createOrFold<AtenFloatScalarOp>(loc, chain.zeroPoint);
           else {
             floatPadValue =
-                AtenFloatScalarOp::create(rewriter, loc, floatPadValue);
-            quantPadValue = Torch::AtenDivFloatOp::create(
-                rewriter, loc, floatPadValue, chain.scale);
-            quantPadValue = Torch::AtenAddFloatIntOp::create(
-                rewriter, loc, quantPadValue, chain.zeroPoint);
+                rewriter.createOrFold<AtenFloatScalarOp>(loc, floatPadValue);
+            quantPadValue = rewriter.createOrFold<Torch::AtenDivFloatOp>(
+                loc, floatPadValue, chain.scale);
+            quantPadValue = rewriter.createOrFold<Torch::AtenAddFloatIntOp>(
+                loc, quantPadValue, chain.zeroPoint);
           }
           // clamp pad value to qint range
           if (auto intType = dyn_cast<mlir::IntegerType>(intDType)) {
@@ -169,21 +162,31 @@ public:
                    "quantized int bitwidth should be less than 64");
             int64_t minInt = isSigned ? -(1 << (width - 1)) : 0;
             int64_t maxInt = isSigned ? -minInt - 1 : ((1 << width) - 1);
-            Value minQValueFloat = ConstantFloatOp::create(
-                rewriter, loc, rewriter.getF64FloatAttr(minInt));
-            Value maxQValueFloat = ConstantFloatOp::create(
-                rewriter, loc, rewriter.getF64FloatAttr(maxInt));
-            SmallVector<int64_t> emptyShape;
-            auto floatTensorType = rewriter.getType<Torch::ValueTensorType>(
-                emptyShape, rewriter.getF64Type());
-            Value quantPadValueTensor = createRank0Tensor(
-                rewriter, loc, floatTensorType, quantPadValue);
-            Value clampedTensor = Torch::AtenClampOp::create(
-                rewriter, loc, floatTensorType, quantPadValueTensor,
-                minQValueFloat, maxQValueFloat);
-            quantPadValue = Torch::AtenItemOp::create(
-                rewriter, loc, rewriter.getType<Torch::FloatType>(),
-                clampedTensor);
+            double constPadValue;
+            if (matchPattern(quantPadValue,
+                             m_TorchConstantFloat(&constPadValue))) {
+              // The tensor clamp below does not fold: clamp a constant here
+              quantPadValue = ConstantFloatOp::create(
+                  rewriter, loc,
+                  rewriter.getF64FloatAttr(std::clamp(
+                      constPadValue, double(minInt), double(maxInt))));
+            } else {
+              Value minQValueFloat = ConstantFloatOp::create(
+                  rewriter, loc, rewriter.getF64FloatAttr(minInt));
+              Value maxQValueFloat = ConstantFloatOp::create(
+                  rewriter, loc, rewriter.getF64FloatAttr(maxInt));
+              SmallVector<int64_t> emptyShape;
+              auto floatTensorType = rewriter.getType<Torch::ValueTensorType>(
+                  emptyShape, rewriter.getF64Type());
+              Value quantPadValueTensor = createRank0Tensor(
+                  rewriter, loc, floatTensorType, quantPadValue);
+              Value clampedTensor = Torch::AtenClampOp::create(
+                  rewriter, loc, floatTensorType, quantPadValueTensor,
+                  minQValueFloat, maxQValueFloat);
+              quantPadValue = Torch::AtenItemOp::create(
+                  rewriter, loc, rewriter.getType<Torch::FloatType>(),
+                  clampedTensor);
+            }
           }
           // quantPadValue is a float, but will get converted/truncated
           currOperands.back() = quantPadValue;
