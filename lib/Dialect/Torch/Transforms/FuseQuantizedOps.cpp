@@ -430,6 +430,77 @@ public:
   }
 };
 
+// Whether two scalar operands hold the same value: the same SSA value, or
+// equal constants.
+static bool isSameScalar(Value a, Value b) {
+  if (a == b)
+    return true;
+  double af, bf;
+  if (matchPattern(a, m_TorchConstantFloat(&af)) &&
+      matchPattern(b, m_TorchConstantFloat(&bf)))
+    return af == bf;
+  int64_t ai, bi;
+  return matchPattern(a, m_TorchConstantInt(&ai)) &&
+         matchPattern(b, m_TorchConstantInt(&bi)) && ai == bi;
+}
+
+// A quantize of a dequantized integer tensor with the same scale and zero
+// point, directly or through a pad that only copies elements (reflect or
+// replicate): [MPTQT(x, s, z) -> Dequant -> (Pad) -> Quantize(s, z)] becomes
+// [(Pad(x)) -> MPTQT(s, z)]. The round trip of x through float is exact, so
+// the result is unchanged, and the pad runs on the integer tensor. QDQ models
+// put such a pair around every pad, and keep it when the op between them folds
+// away (a pad of 0).
+class RemoveQuantizationRoundTrip
+    : public OpRewritePattern<AtenQuantizePerTensorOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(AtenQuantizePerTensorOp op,
+                                PatternRewriter &rewriter) const override {
+    Value input = op.getSelf();
+    Operation *pad = input.getDefiningOp();
+    if (pad && isa<AtenReflectionPad1dOp, AtenReflectionPad2dOp,
+                   AtenReflectionPad3dOp, AtenReplicationPad1dOp,
+                   AtenReplicationPad2dOp, AtenReplicationPad3dOp>(pad))
+      input = pad->getOperand(0);
+    else
+      pad = nullptr;
+    Operation *dequant = input.getDefiningOp();
+    if (!dequant || !isa<AtenDequantizeSelfOp, AtenDequantizeTensorOp>(dequant))
+      return rewriter.notifyMatchFailure(op, "input is not dequantized");
+    auto mptqt = dequant->getOperand(0)
+                     .getDefiningOp<Aten_MakePerTensorQuantizedTensorOp>();
+    if (!mptqt)
+      return rewriter.notifyMatchFailure(op, "not a per-tensor dequantize");
+    if (!isSameScalar(op.getScale(), mptqt.getScale()) ||
+        !isSameScalar(op.getZeroPoint(), mptqt.getZeroPoint()))
+      return rewriter.notifyMatchFailure(op, "quantization parameters differ");
+
+    auto quantTy = dyn_cast<ValueTensorType>(op.getType());
+    auto inputQuantTy = dyn_cast<ValueTensorType>(mptqt.getType());
+    auto intTy = dyn_cast<ValueTensorType>(mptqt.getSelf().getType());
+    if (!quantTy || !inputQuantTy || !intTy || !quantTy.hasDtype() ||
+        !inputQuantTy.hasDtype() || !intTy.hasDtype() ||
+        quantTy.getDtype() != inputQuantTy.getDtype())
+      return rewriter.notifyMatchFailure(op, "quantized dtypes differ");
+
+    Value intValue = mptqt.getSelf();
+    if (pad) {
+      auto padTy = dyn_cast<ValueTensorType>(pad->getResult(0).getType());
+      if (!padTy)
+        return rewriter.notifyMatchFailure(op, "pad result is not a tensor");
+      Operation *intPad = rewriter.clone(*pad);
+      intPad->setOperand(0, intValue);
+      intPad->getResult(0).setType(rewriter.getType<ValueTensorType>(
+          padTy.getOptionalSizes(), intTy.getDtype()));
+      intValue = intPad->getResult(0);
+    }
+    rewriter.replaceOpWithNewOp<Aten_MakePerTensorQuantizedTensorOp>(
+        op, quantTy, intValue, mptqt.getScale(), mptqt.getZeroPoint());
+    return success();
+  }
+};
+
 template <typename SrcOp> class RemoveUnused : public OpRewritePattern<SrcOp> {
 public:
   using OpRewritePattern<SrcOp>::OpRewritePattern;
@@ -459,14 +530,19 @@ public:
         RemoveUnused<AtenTransposeIntOp>, RemoveUnused<AtenSliceTensorOp>,
         RemoveUnused<AtenReshapeOp>, RemoveUnused<PrimsCollapseOp>,
         RemoveUnused<AtenViewOp>, RemoveUnused<AtenPadOp>,
-        RemoveUnused<AtenConstantPadNdOp>,
+        RemoveUnused<AtenConstantPadNdOp>, RemoveUnused<AtenReflectionPad1dOp>,
+        RemoveUnused<AtenReflectionPad2dOp>,
+        RemoveUnused<AtenReflectionPad3dOp>,
+        RemoveUnused<AtenReplicationPad1dOp>,
+        RemoveUnused<AtenReplicationPad2dOp>,
+        RemoveUnused<AtenReplicationPad3dOp>,
         QuantizeOperandsPastCommutingOps<AtenConvolutionOp, 5>,
         QuantizeOperandsPastCommutingOps<AtenReluOp, 0>,
         QuantizeOperandsPastCommutingOps<AtenMatmulOp, 2>,
         QuantizeOperandsPastCommutingOps<AtenMmOp, 4>,
         QuantizeAccumulator<AtenMmOp>, QuantizeAccumulator<AtenMatmulOp>,
-        QuantizeResultLikeOperand<AtenReluOp>, QuantizeBias<AtenConvolutionOp>>(
-        context);
+        QuantizeResultLikeOperand<AtenReluOp>, QuantizeBias<AtenConvolutionOp>,
+        RemoveQuantizationRoundTrip>(context);
 
     GreedyRewriteConfig config;
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),

@@ -187,3 +187,72 @@ func.func @convolution_nobias(%arg0: !torch.vtensor<[1,3,8,8],si8>, %arg1: !torc
   // CHECK: %[[FOUT:.+]] = torch.aten.dequantize.tensor %[[QOUT]] : !torch.vtensor<[1,3,7,7],!torch.qint32> -> !torch.vtensor<[1,3,7,7],f32>
   return %16 : !torch.vtensor<[1,3,7,7],f32>
 }
+
+// -----
+
+// A reflect pad between a dequantize and a quantize with the same scale and
+// zero point runs on the integer tensor.
+// CHECK-LABEL: func.func @reflection_pad_qdq
+// CHECK-DAG:     %[[SCALE:.+]] = torch.constant.float 5.000000e-01
+// CHECK-DAG:     %[[ZP:.+]] = torch.constant.int -3
+// CHECK-NOT:     torch.aten.dequantize
+// CHECK:         %[[PAD:.+]] = torch.aten.reflection_pad1d %arg0, %{{.+}} : !torch.vtensor<[1,4,8],si8>, !torch.list<int> -> !torch.vtensor<[1,4,12],si8>
+// CHECK-NEXT:    %[[Q:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[PAD]], %[[SCALE]], %[[ZP]] : !torch.vtensor<[1,4,12],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,4,12],!torch.qint8>
+// CHECK-NEXT:    %[[REPR:.+]] = torch.aten.int_repr %[[Q]]
+// CHECK-NEXT:    return %[[REPR]]
+func.func @reflection_pad_qdq(%arg0: !torch.vtensor<[1,4,8],si8>) -> !torch.vtensor<[1,4,12],si8> {
+  %scale = torch.constant.float 5.000000e-01
+  %zp = torch.constant.int -3
+  %int2 = torch.constant.int 2
+  %int12 = torch.constant.int 12
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %scale, %zp : !torch.vtensor<[1,4,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,4,8],!torch.qint8>
+  %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[1,4,8],!torch.qint8> -> !torch.vtensor<[1,4,8],f32>
+  %pads = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.reflection_pad1d %1, %pads : !torch.vtensor<[1,4,8],f32>, !torch.list<int> -> !torch.vtensor<[1,4,12],f32>
+  %3 = torch.aten.quantize_per_tensor %2, %scale, %zp, %int12 : !torch.vtensor<[1,4,12],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[1,4,12],!torch.qint8>
+  %4 = torch.aten.int_repr %3 : !torch.vtensor<[1,4,12],!torch.qint8> -> !torch.vtensor<[1,4,12],si8>
+  return %4 : !torch.vtensor<[1,4,12],si8>
+}
+
+// -----
+
+// The quantize after the pad uses another zero point: the pad stays on floats.
+// CHECK-LABEL: func.func @reflection_pad_requantized
+// CHECK:         torch.aten.dequantize.self
+// CHECK:         torch.aten.reflection_pad1d %{{.+}} -> !torch.vtensor<[1,4,12],f32>
+// CHECK:         torch.aten.quantize_per_tensor
+func.func @reflection_pad_requantized(%arg0: !torch.vtensor<[1,4,8],si8>) -> !torch.vtensor<[1,4,12],si8> {
+  %scale = torch.constant.float 5.000000e-01
+  %zp = torch.constant.int -3
+  %zp2 = torch.constant.int 0
+  %int2 = torch.constant.int 2
+  %int12 = torch.constant.int 12
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %scale, %zp : !torch.vtensor<[1,4,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,4,8],!torch.qint8>
+  %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[1,4,8],!torch.qint8> -> !torch.vtensor<[1,4,8],f32>
+  %pads = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %2 = torch.aten.reflection_pad1d %1, %pads : !torch.vtensor<[1,4,8],f32>, !torch.list<int> -> !torch.vtensor<[1,4,12],f32>
+  %3 = torch.aten.quantize_per_tensor %2, %scale, %zp2, %int12 : !torch.vtensor<[1,4,12],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[1,4,12],!torch.qint8>
+  %4 = torch.aten.int_repr %3 : !torch.vtensor<[1,4,12],!torch.qint8> -> !torch.vtensor<[1,4,12],si8>
+  return %4 : !torch.vtensor<[1,4,12],si8>
+}
+
+// -----
+
+// A quantize right after a dequantize with the same scale and zero point, as
+// QDQ models keep around a pad of 0: the integer tensor is used directly.
+// CHECK-LABEL: func.func @quantization_round_trip
+// CHECK-NOT:     torch.aten.dequantize
+// CHECK-NOT:     torch.aten.quantize_per_tensor
+// CHECK:         %[[Q:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0
+// CHECK-NEXT:    %[[REPR:.+]] = torch.aten.int_repr %[[Q]]
+// CHECK-NEXT:    return %[[REPR]]
+func.func @quantization_round_trip(%arg0: !torch.vtensor<[1,4,8],si8>) -> !torch.vtensor<[1,4,8],si8> {
+  %scale = torch.constant.float 5.000000e-01
+  %zp = torch.constant.int -3
+  %int12 = torch.constant.int 12
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %scale, %zp : !torch.vtensor<[1,4,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,4,8],!torch.qint8>
+  %1 = torch.aten.dequantize.self %0 : !torch.vtensor<[1,4,8],!torch.qint8> -> !torch.vtensor<[1,4,8],f32>
+  %2 = torch.aten.quantize_per_tensor %1, %scale, %zp, %int12 : !torch.vtensor<[1,4,8],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[1,4,8],!torch.qint8>
+  %3 = torch.aten.int_repr %2 : !torch.vtensor<[1,4,8],!torch.qint8> -> !torch.vtensor<[1,4,8],si8>
+  return %3 : !torch.vtensor<[1,4,8],si8>
+}
