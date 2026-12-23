@@ -122,3 +122,18 @@ func.func @test_gru_full_sequence_lens(%arg0: !torch.vtensor<[4,2,3],f32>, %arg1
   %0:2 = torch.operator "onnx.GRU"(%arg0, %arg1, %arg2, %none, %lens) {torch.onnx.hidden_size = 5 : si64} : (!torch.vtensor<[4,2,3],f32>, !torch.vtensor<[1,15,3],f32>, !torch.vtensor<[1,15,5],f32>, !torch.none, !torch.vtensor<[2],si32>) -> (!torch.none, !torch.vtensor<[1,2,5],f32>)
   return %0#1 : !torch.vtensor<[1,2,5],f32>
 }
+
+// -----
+
+// A GRU that declares only Y (no Y_h result) lowers without asserting.
+// CHECK-LABEL:   func.func @test_gru_bidirectional_y_only(
+// CHECK:           torch.prim.Loop
+// CHECK:           torch.prim.Loop
+// CHECK:           %[[Y:.*]] = torch.aten.cat {{.*}} -> !torch.vtensor<[4,2,2,5],f32>
+// CHECK-NOT:       torch.operator "onnx.GRU"
+// CHECK:           return %[[Y]] : !torch.vtensor<[4,2,2,5],f32>
+
+func.func @test_gru_bidirectional_y_only(%arg0: !torch.vtensor<[4,2,3],f32>, %arg1: !torch.vtensor<[2,15,3],f32>, %arg2: !torch.vtensor<[2,15,5],f32>) -> !torch.vtensor<[4,2,2,5],f32> attributes {torch.onnx_meta.ir_version = 9 : si64, torch.onnx_meta.opset_version = 20 : si64, torch.onnx_meta.producer_name = "", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.GRU"(%arg0, %arg1, %arg2) {torch.onnx.direction = "bidirectional", torch.onnx.hidden_size = 5 : si64} : (!torch.vtensor<[4,2,3],f32>, !torch.vtensor<[2,15,3],f32>, !torch.vtensor<[2,15,5],f32>) -> !torch.vtensor<[4,2,2,5],f32>
+  return %0 : !torch.vtensor<[4,2,2,5],f32>
+}

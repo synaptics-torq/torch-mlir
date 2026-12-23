@@ -1641,7 +1641,10 @@ LogicalResult OnnxGruExpander(OpBinder binder,
   Value Y_h_final =
       binder.tensorResultTypeAtIndex(Y_hType, 1) ? cstNone : Y_h_result;
 
-  rewriter.replaceOp(binder.op, mlir::ValueRange{Y_final, Y_h_final});
+  // The op may declare only Y.
+  SmallVector<Value> outputs = {Y_final, Y_h_final};
+  outputs.resize(binder.getNumResults());
+  rewriter.replaceOp(binder.op, outputs);
   return success();
 }
 
